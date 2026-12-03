@@ -1,0 +1,8 @@
+.env
+.venv/
+__pycache__/
+*.part
+*.tmp
+data/jiji/jiji.db*
+data/jiji/.last_export
+data/jiji/raw/
