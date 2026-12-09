@@ -144,7 +144,7 @@ def fetch_detail(session, guid, retries=3):
             r = session.get(f"{ITEM_URL}/{guid}", params={"webp": "false"}, timeout=30)
             if is_challenge(r):
                 raise ChallengeError("Cloudflare challenge on item detail")
-            if r.status_code == 404:
+            if r.status_code in (404, 410):
                 return "missing", None
             if r.status_code == 200:
                 created = (r.json().get("advert") or {}).get("date_created")
@@ -223,11 +223,10 @@ def upsert(db, rows, now):
 
 
 # ---------- phase 1: listings ----------
-def scrape_listings(db, session, cat, salt, max_pages, lsmid=None):
-    done = get_state(db, f"{cat}:backfill_done") == "1"
-    page = 1 if done else int(get_state(db, f"{cat}:next_page") or 1)
-    log.info("%s: %s mode, starting at page %d", cat, "incremental" if done else "backfill", page)
-    fetched = bad = quiet = total_new = 0
+def _crawl(db, session, cat, salt, start, max_pages, lsmid, stop_when_quiet, state_key=None, label=""):
+    """Fetch list pages from `start`. Returns (next_page, status) where status is one of:
+    'ended' (the feed ran out), 'quiet' (two batches with nothing new), 'cap' (page cap reached), 'failed'."""
+    page, fetched, bad, quiet, total_new = start, 0, 0, 0, 0
     with ThreadPoolExecutor(WORKERS) as pool:
         while max_pages is None or fetched < max_pages:
             n = WORKERS if max_pages is None else min(WORKERS, max_pages - fetched)
@@ -242,7 +241,7 @@ def scrape_listings(db, session, cat, salt, max_pages, lsmid=None):
                 bad += 1
                 if bad >= 2:
                     log.error("%s: repeated failures, giving up for now", cat)
-                    return False
+                    return page, "failed"
                 continue
             bad, now, new, ended = 0, utcnow(), 0, False
             for items in ok:
@@ -253,24 +252,51 @@ def scrape_listings(db, session, cat, salt, max_pages, lsmid=None):
             page += len(ok)
             fetched += len(ok)
             total_new += new
-            if not done:
-                set_state(db, f"{cat}:next_page", page)
-            log.info("%s: pages up to %d, %d new this batch, %d new this run", cat, page - 1, new, total_new)
+            if state_key:
+                set_state(db, state_key, page)
+            log.info("%s (%s): pages up to %d, %d new this batch, %d new this pass",
+                     cat, label, page - 1, new, total_new)
             if ended:
-                if not done:
-                    set_state(db, f"{cat}:backfill_done", 1)
-                    set_state(db, f"{cat}:next_page", 1)
-                if db.execute("SELECT COUNT(*) FROM listings WHERE category=?", (cat,)).fetchone()[0] == 0:
-                    log.warning("%s: no listings found, check that the slug is right", cat)
-                log.info("%s: reached the end of the feed", cat)
-                return True
-            if done:
+                return page, "ended"
+            if stop_when_quiet:
                 quiet = quiet + 1 if new == 0 else 0
                 if quiet >= 2:
-                    return True
-    if done:
+                    return page, "quiet"
+    return page, "cap"
+
+
+def _warn_if_empty(db, cat):
+    if db.execute("SELECT COUNT(*) FROM listings WHERE category=?", (cat,)).fetchone()[0] == 0:
+        log.warning("%s: no listings found, check that the slug is right", cat)
+
+
+def scrape_listings(db, session, cat, salt, max_pages, lsmid=None):
+    """Pass 1 always starts at the top of the newest-first feed, so listings posted since the last run are
+    never missed. Pass 2 keeps filling in older listings until the whole feed has been covered once."""
+    done = get_state(db, f"{cat}:backfill_done") == "1"
+
+    log.info("%s: checking the top of the feed for new listings", cat)
+    _, status = _crawl(db, session, cat, salt, 1, max_pages, lsmid, True, label="top")
+    if status == "failed":
+        return False
+    if status == "cap":
         log.warning("%s: page cap reached before hitting known listings, there may be a gap", cat)
-    return True
+    if status == "ended":
+        _warn_if_empty(db, cat)
+        if not done:
+            set_state(db, f"{cat}:backfill_done", 1)   # the top pass already reached the end
+        return True
+    if done:
+        return True
+
+    start = int(get_state(db, f"{cat}:next_page") or 1)
+    log.info("%s: backfill continues at page %d", cat, start)
+    _, status = _crawl(db, session, cat, salt, start, max_pages, lsmid, False, f"{cat}:next_page", "backfill")
+    if status == "ended":
+        set_state(db, f"{cat}:backfill_done", 1)
+        set_state(db, f"{cat}:next_page", 1)
+        log.info("%s: backfill reached the end of the feed", cat)
+    return status != "failed"
 
 
 # ---------- phase 2: real dates ----------
